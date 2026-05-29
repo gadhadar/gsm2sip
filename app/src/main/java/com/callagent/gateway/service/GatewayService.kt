@@ -125,11 +125,13 @@ class GatewayService : Service() {
         if (busy) return
         val newIp = getLocalIp()
         if (newIp == "0.0.0.0") return
-        val ipChanged = newIp != currentLocalIp
-        val notRegistered = sipClient?.registered != true
-        if (ipChanged || notRegistered) {
-            if (ipChanged) broadcastLog("Network changed: $currentLocalIp → $newIp")
-            else broadcastLog("Network recovered, reconnecting...")
+        // Only reconnect on an actual IP change. Do NOT reconnect merely because
+        // we're not registered yet — capability callbacks fire repeatedly and
+        // would tear down/recreate the client (and its socket) every few seconds,
+        // so a reply never lands on a stable socket. The monitorLoop already
+        // re-registers on the existing socket when not registered.
+        if (newIp != currentLocalIp) {
+            broadcastLog("Network changed: $currentLocalIp → $newIp")
             reconnect()
         }
     }
@@ -216,6 +218,16 @@ class GatewayService : Service() {
             return
         }
 
+        // Dedup concurrent starts: sipClient is assigned asynchronously on the
+        // gateway-init thread, so two rapid ACTION_START intents (Activity +
+        // START_STICKY/BootReceiver) can both pass the null check above and each
+        // spin up a SipClient — two sockets on :5060, and replies then land on a
+        // non-deterministic socket. The initializing flag is the real lock.
+        if (!initializing.compareAndSet(false, true)) {
+            Log.i(TAG, "startGateway: init already in progress, skipping")
+            return
+        }
+
         // Clean up any existing client before starting a new one
         orchestrator?.stop()
         sipClient?.stop()
@@ -242,6 +254,7 @@ class GatewayService : Service() {
             Log.e(TAG, "Missing SIP configuration")
             broadcastLog("ERROR: Missing server or username")
             broadcastStatus("ERROR", "Missing SIP configuration")
+            initializing.set(false)
             stopSelf()
             return
         }
@@ -274,7 +287,6 @@ class GatewayService : Service() {
             )
         }
         acquireLocks()
-        initializing.set(true)
 
         // Run network I/O off the main thread (Android blocks sockets on main thread)
         thread(name = "gateway-init") {
@@ -296,16 +308,26 @@ class GatewayService : Service() {
         currentLocalIp = localIp
         broadcastLog("Local IP: $localIp")
 
-        // STUN: discover public IP for NAT traversal
-        val stunResult = try { StunClient.discover() } catch (e: Exception) {
-            Log.e(TAG, "STUN exception: ${e.javaClass.simpleName}: ${e.message}")
-            null
-        }
-        val publicIp = stunResult?.publicIp ?: localIp
-        if (stunResult != null) {
-            broadcastLog("STUN public IP: ${stunResult.publicIp}:${stunResult.publicPort}")
+        // STUN is only meaningful for a public SIP server behind NAT. When the
+        // server is on the LAN (private address), STUN returns the cellular
+        // public IP, which then leaks into Via/Contact and breaks routing — and
+        // the 30s STUN poll churns reconnects. For a LAN server, use the local
+        // IP directly and skip STUN entirely.
+        val publicIp = if (isLanServer(cfgServer)) {
+            broadcastLog("LAN server $cfgServer — using local IP $localIp (STUN skipped)")
+            localIp
         } else {
-            broadcastLog("STUN failed, using local IP for SDP")
+            val stunResult = try { StunClient.discover() } catch (e: Exception) {
+                Log.e(TAG, "STUN exception: ${e.javaClass.simpleName}: ${e.message}")
+                null
+            }
+            if (stunResult != null) {
+                broadcastLog("STUN public IP: ${stunResult.publicIp}:${stunResult.publicPort}")
+                stunResult.publicIp
+            } else {
+                broadcastLog("STUN failed, using local IP for SDP")
+                localIp
+            }
         }
 
         if (stopped) return
@@ -316,10 +338,24 @@ class GatewayService : Service() {
             serverDomain = cfgServer,
             serverPort = cfgPort,
             localIp = localIp,
-            localPort = 5060,
+            // Use a non-5060 local port. On this device, inbound UDP to dest
+            // port 5060 is never delivered to our socket (the IMS/telephony
+            // stack reserves 5060 — not visible in iptables/xfrm). A valid SIP
+            // reply physically arrives on wlan0 but the kernel never queues it.
+            // Binding 5062 sidesteps the reservation; rewrite_contact/force_rport
+            // on Asterisk make the non-standard port transparent.
+            localPort = 5062,
             publicIp = publicIp
         )
         sipClient = sip
+
+        // For a LAN server, fence the SIP socket to the WiFi network. Without
+        // this, Android delivers inbound replies only on the default network
+        // (cellular), so SIP responses on WiFi are silently dropped.
+        if (isLanServer(cfgServer)) {
+            sip.bindNetwork = findWifiNetwork()
+            broadcastLog("Binding SIP socket to WiFi network: ${sip.bindNetwork}")
+        }
 
         val orch = CallOrchestrator(this, sip)
         orch.listener = object : CallOrchestrator.OrchestratorListener {
@@ -537,6 +573,28 @@ class GatewayService : Service() {
     }
 
     // ── Network ─────────────────────────────────────────
+
+    /** Find the WiFi network so the SIP socket can be fenced to it. */
+    private fun findWifiNetwork(): Network? {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.allNetworks.firstOrNull { net ->
+                cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** True if the SIP server resolves to a private/LAN address (no STUN needed). */
+    private fun isLanServer(server: String): Boolean {
+        return try {
+            val addr = java.net.InetAddress.getByName(server)
+            addr.isSiteLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     private fun getLocalIp(): String {
         try {

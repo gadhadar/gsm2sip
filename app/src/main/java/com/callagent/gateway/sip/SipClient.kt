@@ -6,6 +6,9 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
+import java.net.StandardProtocolFamily
+import java.net.StandardSocketOptions
+import java.nio.channels.DatagramChannel
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
@@ -31,6 +34,8 @@ class SipClient(
     val serverAddress: Pair<String, Int> get() = Pair(serverDomain, serverPort)
 
     private var socket: DatagramSocket? = null
+    /** Underlying IPv4 channel backing [socket]; closed alongside it. */
+    private var channel: DatagramChannel? = null
     /** Pre-resolved server address — avoids DNS on main thread */
     @Volatile private var resolvedServerAddr: InetAddress? = null
     private val cseq = AtomicInteger(1)
@@ -49,6 +54,13 @@ class SipClient(
     @Volatile var listener: Listener? = null
     /** Log callback — forwards key SIP events to the UI */
     @Volatile var logListener: ((String) -> Unit)? = null
+    /**
+     * Network to bind the SIP socket to (e.g. WiFi). On Android, a socket not
+     * bound to a Network is fenced to the default network (often cellular), so
+     * inbound packets arriving on another interface (WiFi) are never delivered.
+     * Binding to the WiFi Network fixes both send routing and inbound delivery.
+     */
+    @Volatile var bindNetwork: android.net.Network? = null
 
     private fun uiLog(msg: String) {
         Log.i(TAG, msg)
@@ -96,23 +108,46 @@ class SipClient(
         sendExecutor = null
         socket?.close()
         socket = null
+        channel?.let { try { it.close() } catch (_: Exception) {} }
+        channel = null
         resolvedServerAddr = null
     }
 
     private fun createSocket() {
+        channel?.let { try { it.close() } catch (_: Exception) {} }
+        channel = null
         socket?.close()
         sendExecutor?.shutdownNow()
-        val s = DatagramSocket(null)
-        s.reuseAddress = true
-        s.bind(InetSocketAddress(localPort))
+        // Force a true AF_INET (IPv4) socket via an INET-family DatagramChannel.
+        // This device (Android 15) does NOT deliver native IPv4 UDP packets to
+        // dual-stack AF_INET6 sockets — a plain DatagramSocket is AF_INET6 and
+        // silently drops every inbound IPv4 reply. preferIPv4Stack is ignored at
+        // runtime, so we must pick the family explicitly here.
+        val ch = DatagramChannel.open(StandardProtocolFamily.INET)
+        ch.setOption(StandardSocketOptions.SO_REUSEADDR, true)
+        val bindAddr = if (localIp.isNotEmpty() && localIp != "0.0.0.0")
+            InetSocketAddress(InetAddress.getByName(localIp), localPort)
+        else
+            InetSocketAddress(localPort)
+        ch.bind(bindAddr)
+        val s = ch.socket()
+        // Fence the socket to the WiFi network so inbound packets on wlan0 are
+        // delivered (Android otherwise fences sockets to the default network).
+        bindNetwork?.let {
+            try {
+                it.bindSocket(s)
+                uiLog("Socket bound to network $it")
+            } catch (e: Exception) {
+                uiLog("bindSocket to $it failed: ${e.message}")
+            }
+        }
         s.soTimeout = 5000
-        s.receiveBufferSize = 65535
-        s.sendBufferSize = 65535
+        channel = ch
         socket = s
         sendExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "SIP-Send") }
         // Resolve server DNS now (background thread) so sendTo never blocks on DNS
         resolvedServerAddr = InetAddress.getByName(serverDomain)
-        uiLog("Socket bound to $localIp:$localPort")
+        uiLog("Socket bound to $localIp:$localPort (IPv4)")
     }
 
     // ── Send ────────────────────────────────────────────
@@ -158,6 +193,7 @@ class SipClient(
     // ── Receive Loop ────────────────────────────────────
 
     private fun receiveLoop() {
+        Log.i(TAG, "receiveLoop started on ${socket?.localSocketAddress}")
         val buf = ByteArray(4096)
         while (running.get()) {
             try {
@@ -166,6 +202,7 @@ class SipClient(
                 s.receive(packet)
                 val data = String(packet.data, 0, packet.length)
                 val address = Pair(packet.address.hostAddress ?: "", packet.port)
+                Log.d(TAG, "RX ${packet.length}B from ${address.first}:${address.second}: ${data.substringBefore("\r\n")}")
                 handlePacket(data, address)
             } catch (_: SocketTimeoutException) {
                 // normal
@@ -173,6 +210,7 @@ class SipClient(
                 if (running.get()) uiLog("Receive error: ${e.message}")
             }
         }
+        Log.i(TAG, "receiveLoop exited")
     }
 
     private fun handlePacket(data: String, address: Pair<String, Int>) {
