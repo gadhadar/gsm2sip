@@ -43,6 +43,8 @@ class GatewayService : Service() {
     private var orchestrator: CallOrchestrator? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    /** Needed to receive multicast (mDNS) so .local server names resolve. */
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     /** Saved config for reconnect */
     private var cfgServer = ""
@@ -308,13 +310,30 @@ class GatewayService : Service() {
         currentLocalIp = localIp
         broadcastLog("Local IP: $localIp")
 
+        // Resolve the server name to an IP up front. Android's mDNS (.local)
+        // resolution is racy and often fails the first try, so retry a few
+        // times (the multicast lock is held). Using the resolved IP downstream
+        // also avoids re-resolving inside SipClient.
+        val serverIp = resolveServerIp(cfgServer)
+        if (serverIp == null) {
+            broadcastLog("ERROR: cannot resolve '$cfgServer' — retrying in 15s")
+            broadcastStatus("ERROR", "Cannot resolve $cfgServer")
+            updateNotification(NotifState.ERROR, "Can't find $cfgServer")
+            thread(name = "gateway-resolve-retry") {
+                try { Thread.sleep(15_000) } catch (_: InterruptedException) { return@thread }
+                if (!stopped) reconnect()
+            }
+            return
+        }
+        if (serverIp != cfgServer) broadcastLog("Resolved $cfgServer -> $serverIp")
+
         // STUN is only meaningful for a public SIP server behind NAT. When the
         // server is on the LAN (private address), STUN returns the cellular
         // public IP, which then leaks into Via/Contact and breaks routing — and
         // the 30s STUN poll churns reconnects. For a LAN server, use the local
         // IP directly and skip STUN entirely.
-        val publicIp = if (isLanServer(cfgServer)) {
-            broadcastLog("LAN server $cfgServer — using local IP $localIp (STUN skipped)")
+        val publicIp = if (isLanServer(serverIp)) {
+            broadcastLog("LAN server $cfgServer ($serverIp) — using local IP $localIp (STUN skipped)")
             localIp
         } else {
             val stunResult = try { StunClient.discover() } catch (e: Exception) {
@@ -335,7 +354,7 @@ class GatewayService : Service() {
         val sip = SipClient(
             username = cfgUser,
             password = cfgPass,
-            serverDomain = cfgServer,
+            serverDomain = serverIp,
             serverPort = cfgPort,
             localIp = localIp,
             // Use a non-5060 local port. On this device, inbound UDP to dest
@@ -533,14 +552,24 @@ class GatewayService : Service() {
         wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "gateway:wifi").apply {
             acquire()
         }
-        Log.i(TAG, "Wake + WiFi locks acquired")
+        try {
+            multicastLock = wm.createMulticastLock("gateway:mdns").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Multicast lock unavailable: ${e.message}")
+        }
+        Log.i(TAG, "Wake + WiFi + Multicast locks acquired")
     }
 
     private fun releaseLocks() {
         wakeLock?.let { if (it.isHeld) it.release() }
         wifiLock?.let { if (it.isHeld) it.release() }
+        multicastLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         wifiLock = null
+        multicastLock = null
     }
 
     // ── Broadcast to MainActivity ────────────────────────
@@ -573,6 +602,25 @@ class GatewayService : Service() {
     }
 
     // ── Network ─────────────────────────────────────────
+
+    /**
+     * Resolve a server name (possibly an mDNS .local name) to an IP string.
+     * Retries because Android's mDNS resolution frequently fails the first
+     * attempt. Returns null if it can't be resolved after several tries.
+     * IP literals resolve immediately on the first attempt.
+     */
+    private fun resolveServerIp(server: String): String? {
+        repeat(6) { attempt ->
+            try {
+                val addr = java.net.InetAddress.getByName(server)
+                return addr.hostAddress
+            } catch (e: Exception) {
+                if (attempt == 0) broadcastLog("Resolving $server ...")
+                try { Thread.sleep(2000) } catch (_: InterruptedException) { return null }
+            }
+        }
+        return null
+    }
 
     /** Find the WiFi network so the SIP socket can be fenced to it. */
     private fun findWifiNetwork(): Network? {
