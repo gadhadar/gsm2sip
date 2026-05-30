@@ -155,20 +155,23 @@ data class DeviceProfile(
                 val sb = StringBuilder()
                 val bin = tinymixBin
                 if (bin.isNotEmpty()) {
-                    // Compact discovery: NSRC/bridge state + ALSA cards only.
-                    // Full routing map established in v2.8.42 — no need for
-                    // bulk control dumps, enum lists, or mixer_paths.xml parsing.
-                    val result = RootShell.execForOutput(
+                    // ABOX/NSRC controls only exist on Samsung Exynos. Probing
+                    // them on Qualcomm devices made tinymix hang for 8+ seconds
+                    // and stalled the audio bridge. Skip the ABOX probes there
+                    // and only log the ALSA cards.
+                    val isExynos = Build.HARDWARE.lowercase().contains("exynos")
+                    val cmd = if (isExynos) {
                         "echo '=== ALSA cards ==='; cat /proc/asound/cards 2>/dev/null; " +
                         "echo '=== NSRC/Bridge state ==='; " +
                         "for i in 0 1 2 3 4; do " +
                         "  echo -n \"NSRC\${i}=\"; $bin \"ABOX NSRC\${i}\" 2>/dev/null || echo 'N/A'; " +
                         "  echo -n \"NSRC\${i}_Bridge=\"; $bin \"ABOX NSRC\${i} Bridge\" 2>/dev/null || echo 'N/A'; " +
                         "done; " +
-                        "echo -n 'SoundType='; $bin 'ABOX Sound Type' 2>/dev/null || echo 'N/A'; " +
-                        "echo '=== total controls ==='; $bin 2>&1 | wc -l",
-                        timeoutMs = 8000
-                    )
+                        "echo -n 'SoundType='; $bin 'ABOX Sound Type' 2>/dev/null || echo 'N/A'"
+                    } else {
+                        "echo '=== ALSA cards ==='; cat /proc/asound/cards 2>/dev/null"
+                    }
+                    val result = RootShell.execForOutput(cmd, timeoutMs = 4000)
                     sb.appendLine(result)
                 } else {
                     sb.appendLine("=== tinymix not available ===")
@@ -211,6 +214,13 @@ data class DeviceProfile(
                 // Samsung Galaxy S10e Exynos (Exynos 9820)
                 board.contains("exynos9820") || hw.contains("exynos") && model.contains("sm-g970") ->
                     exynos9820()
+
+                // OnePlus 5T (MSM8998 / Snapdragon 835 / Tasha WCD9335 codec).
+                // Same incall_music architecture as generic QCOM but ONLY
+                // MultiMedia2 exists — tinymix hangs reading the missing
+                // MultiMedia1 control, so we never go through the generic path.
+                board.contains("msm8998") ->
+                    msm8998()
 
                 // Generic Qualcomm — try incall_music, skip WCD9304-specific controls
                 hw.contains("qcom") || hw.contains("qualcomm") ->
@@ -431,6 +441,54 @@ data class DeviceProfile(
             // modem TX — HAL ignores it.  USAGE_MEDIA is correct because we
             // need audio on SIFS where the rerouted NSRC bridge can capture it.
             playbackUsage = -1,  // default = USAGE_MEDIA
+            routeChangeDelayMs = 500,
+            appopsPropagationMs = 300,
+        )
+
+        /** OnePlus 5T / Snapdragon 835 (MSM8998 / Tasha WCD9335 codec).
+         *
+         *  Mixer paths (from /vendor/etc/mixer_paths_tasha.xml):
+         *    - Incall Music: ONLY "Incall_Music Audio Mixer MultiMedia2" exists.
+         *      (genericQualcomm also probes MultiMedia1 → tinymix hangs.)
+         *    - Incall Recording: "MultiMedia9 Mixer VOC_REC_DL" / "VOC_REC_UL"
+         *      — set automatically by the HAL when the app records via
+         *      AudioSource.VOICE_DOWNLINK / VOICE_CALL. Requires
+         *      CAPTURE_AUDIO_OUTPUT, which the Magisk module grants.
+         *    - "Voice Rx Device Mute" and "Voice Tx Mute" exist and work.
+         */
+        fun msm8998() = DeviceProfile(
+            name = "MSM8998 (Snapdragon 835 / Tasha)",
+            mixerSetupCmd = buildString {
+                // Mute Rx so the speaker doesn't play the downlink directly
+                // (the bridge captures it via VOC_REC_DL and forwards as RTP).
+                append("tinymix 'Voice Rx Device Mute' 1 2>/dev/null; ")
+                // Keep Tx open so AudioTrack audio can inject via Incall_Music.
+                append("tinymix 'Voice Tx Mute' 0 2>/dev/null; ")
+                // Enable Incall_Music injection mixer — MultiMedia2 only.
+                append("tinymix 'Incall_Music Audio Mixer MultiMedia2' 1 2>/dev/null")
+            },
+            mixerRestoreCmd = buildString {
+                append("tinymix 'Voice Rx Device Mute' 0 2>/dev/null; ")
+                append("tinymix 'Voice Tx Mute' 0 2>/dev/null; ")
+                append("tinymix 'Incall_Music Audio Mixer MultiMedia2' 0 2>/dev/null")
+            },
+            mixerIncallMusicCmd = buildString {
+                append("tinymix 'Incall_Music Audio Mixer MultiMedia2' 1 2>/dev/null; ")
+                append("tinymix 'Voice Tx Mute' 0 2>/dev/null")
+            },
+            mixerDiagGrep = "tinymix 2>&1 | grep -iE '(Voice (Rx|Tx)|Incall_Music|MultiMedia[89] Mixer VOC_REC)'",
+            musicVolPercent = 20,
+            captureGain = 1,
+            playbackGain = 2,
+            noiseGateThreshold = 350,
+            echoGateThreshold = 300,
+            doubleTalkRatio = 1.5f,
+            requireSpeakerMode = true,
+            incallMusicParam = "incall_music_enabled",
+            // VOICE_DOWNLINK is captured via the HAL's VOC_REC_DL mixer path.
+            voiceDownlinkWorks = true,
+            voiceCallVolPercent = 0,
+            playbackUsage = -1,
             routeChangeDelayMs = 500,
             appopsPropagationMs = 300,
         )

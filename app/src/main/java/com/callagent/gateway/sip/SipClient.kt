@@ -141,6 +141,12 @@ class SipClient(
                 uiLog("bindSocket to $it failed: ${e.message}")
             }
         }
+        // Force blocking mode AFTER bindSocket. On Android, Network.bindSocket()
+        // can leave the underlying channel non-blocking, which then makes the
+        // DatagramSocketAdaptor's send() throw IllegalBlockingModeException on
+        // every REGISTER. Re-asserting blocking here keeps doSend/receiveLoop
+        // working regardless of what the network binding did.
+        ch.configureBlocking(true)
         s.soTimeout = 5000
         channel = ch
         socket = s
