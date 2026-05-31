@@ -11,8 +11,8 @@ android {
         applicationId = "com.callagent.gateway"
         minSdk = 26
         targetSdk = 34
-        versionCode = 344
-        versionName = "2.8.66-lowlat-mm2"
+        versionCode = 349
+        versionName = "2.8.71-vol40"
     }
 
     buildTypes {

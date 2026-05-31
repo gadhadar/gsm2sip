@@ -485,7 +485,10 @@ data class DeviceProfile(
                 append("tinymix 'Voice Tx Mute' 0 2>/dev/null")
             },
             mixerDiagGrep = "tinymix 2>&1 | grep -iE '(Voice (Rx|Tx)|Incall_Music|MultiMedia[89] Mixer VOC_REC)'",
-            musicVolPercent = 20,
+            // 20/2 was audible-but-low; 60/4 went silent (gain=4 was clipping
+            // and/or vol=60 crossed a routing threshold). Try 40/2 — modest
+            // volume bump only, no software gain change.
+            musicVolPercent = 40,
             captureGain = 1,
             playbackGain = 2,
             noiseGateThreshold = 350,

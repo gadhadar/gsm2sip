@@ -891,7 +891,22 @@ class RtpSession(
         // continuously, preventing underruns.  Removing the old 20ms prefill
         // saves that much initial latency.
         track.play()
-        Log.i(TAG, "Playback started (rate=$playbackRate usage=$playbackUsageName deepBuffer=true)")
+        // Diagnostic: was the requested performance mode actually granted, and
+        // which device did the AudioPolicy pick? On Tasha (MSM8998) we ask for
+        // PERFORMANCE_MODE_LOW_LATENCY to land on a MultiMedia output the
+        // Incall_Music mixer can reach, but the grant is HAL-state-dependent.
+        val perfMode = try { track.performanceMode } catch (_: Exception) { -1 }
+        val perfName = when (perfMode) {
+            AudioTrack.PERFORMANCE_MODE_NONE -> "NONE"
+            AudioTrack.PERFORMANCE_MODE_LOW_LATENCY -> "LOW_LATENCY"
+            AudioTrack.PERFORMANCE_MODE_POWER_SAVING -> "POWER_SAVING"
+            else -> "?$perfMode"
+        }
+        val routedDev = try {
+            val d = track.routedDevice
+            "${d?.type}:${d?.productName}"
+        } catch (_: Exception) { "?" }
+        Log.i(TAG, "Playback started (rate=$playbackRate usage=$playbackUsageName perfMode=$perfName routedDev=$routedDev)")
 
         // CRITICAL: Set incall_music_enabled=true AFTER AudioTrack.play().
         // The Qualcomm HAL starts the incall-music usecase only when there
