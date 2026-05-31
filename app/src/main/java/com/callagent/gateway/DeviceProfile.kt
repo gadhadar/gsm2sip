@@ -83,6 +83,14 @@ data class DeviceProfile(
      *  -1 = use USAGE_MEDIA (default). */
     val playbackUsage: Int = -1,
 
+    /** Force AudioTrack PERFORMANCE_MODE_LOW_LATENCY. The default path on
+     *  Qualcomm goes through deep-buffer-playback (MultiMedia1), which has
+     *  no Incall_Music mixer on Tasha (MSM8998) — so audio leaks to the
+     *  loudspeaker. Low-latency lands on a different MultiMedia output that
+     *  the Incall_Music mixer can intercept on some devices. Disabled on
+     *  MSM8930 where low-latency maps to MultiMedia5 (no Incall mixer). */
+    val useLowLatencyPlayback: Boolean = false,
+
     // ── Timing ──
 
     /** Delay (ms) after speaker route change before mixer setup. */
@@ -488,7 +496,16 @@ data class DeviceProfile(
             // VOICE_DOWNLINK is captured via the HAL's VOC_REC_DL mixer path.
             voiceDownlinkWorks = true,
             voiceCallVolPercent = 0,
+            // Back to USAGE_MEDIA — STREAM_VOICE_CALL also landed on the
+            // OnePlus speaker because in speaker-mode it's the call's
+            // downlink path. We want the Incall_Music mixer to pick up the
+            // AudioTrack instead.
             playbackUsage = -1,
+            // Force LOW_LATENCY so the AudioTrack doesn't go through
+            // deep-buffer-playback (MultiMedia1 on Tasha, no Incall mixer).
+            // On MSM8998 low-latency lands on a MultiMedia output the
+            // Incall_Music Audio Mixer MultiMedia2 can route to the modem TX.
+            useLowLatencyPlayback = true,
             routeChangeDelayMs = 500,
             appopsPropagationMs = 300,
         )

@@ -321,7 +321,7 @@ class RtpSession(
             AudioAttributes.USAGE_VOICE_COMMUNICATION -> "VOICE_COMMUNICATION"
             else -> "usage=$usage"
         }
-        val track = AudioTrack.Builder()
+        val trackBuilder = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(usage)
@@ -337,7 +337,10 @@ class RtpSession(
             )
             .setBufferSizeInBytes(playBufSize)
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
+        if (profile.useLowLatencyPlayback) {
+            trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+        }
+        val track = trackBuilder.build()
         audioTrack = track
 
         // No platform AEC — AudioTrack is on USAGE_MEDIA (different stream
